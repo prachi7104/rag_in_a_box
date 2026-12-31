@@ -1,0 +1,64 @@
+name: verify
+on: { push: { branches: ['verify/**'] } }
+permissions: { contents: read }
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - run: scripts/helm-monitoring-check.sh
+      - name: Every other Helm step of ci.yml
+        if: always()
+        run: |
+          git show HEAD~1:.github/workflows/ci.yml > /tmp/ci.yml
+          n=$(yq '.jobs.helm.steps | length' /tmp/ci.yml)
+          for i in $(seq 2 $((n-1))); do
+            yq ".jobs.helm.steps[$i].name" /tmp/ci.yml
+            yq ".jobs.helm.steps[$i].run" /tmp/ci.yml > /tmp/step.sh
+            bash -e /tmp/step.sh > /tmp/out 2>&1 || { cat /tmp/out; exit 1; }
+          done
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - run: kind create cluster --wait 120s
+      - run: |
+          kubectl create -f https://github.com/prometheus-operator/prometheus-operator/releases/latest/download/bundle.yaml
+          kubectl wait --for=condition=Available deploy/prometheus-operator --timeout=180s
+          kubectl create ns rag
+          helm install ragbox deploy/helm/ragbox -n rag --set secrets.apiKeys.openai=sk-fake --set config.metrics.port=9090 \
+            --set worker.enabled=true --set replicaCount=1 --set resources.requests.cpu=100m --set resources.requests.memory=512Mi \
+            --set monitoring.podMonitor.enabled=true --set monitoring.podMonitor.interval=10s --set monitoring.podMonitor.labels.release=prom \
+            --set monitoring.prometheusRule.enabled=true --set monitoring.prometheusRule.labels.release=prom --set monitoring.prometheusRule.maxSourceAgeSeconds=93600
+          kubectl create sa prom
+          kubectl create clusterrolebinding prom --clusterrole=cluster-admin --serviceaccount=default:prom
+          kubectl apply -f - <<'Y'
+          apiVersion: monitoring.coreos.com/v1
+          kind: Prometheus
+          metadata: { name: p }
+          spec:
+            serviceAccountName: prom
+            evaluationInterval: 10s
+            podMonitorSelector: { matchLabels: { release: prom } }
+            podMonitorNamespaceSelector: {}
+            ruleSelector: { matchLabels: { release: prom } }
+            ruleNamespaceSelector: {}
+          Y
+          kubectl rollout status -n rag deploy/ragbox --timeout=420s
+          kubectl rollout status -n rag deploy/ragbox-worker --timeout=300s
+          kubectl wait --for=condition=Ready pod/prometheus-p-0 --timeout=180s || { sleep 20; kubectl wait --for=condition=Ready pod/prometheus-p-0 --timeout=120s; }
+      - run: |
+          kubectl port-forward pod/prometheus-p-0 9090 > /dev/null & sleep 60
+          q() { curl -fsS localhost:9090/api/v1/query --data-urlencode "query=$1" | jq -c '.data.result[] | [.metric, .value[1]]'; }
+          q up; q 'ragbox_ready{job="rag/ragbox"}'
+          [ "$(q 'up{job="rag/ragbox"} == 1' | wc -l)" = 2 ]
+          curl -fsS localhost:9090/api/v1/rules | jq -r '.data.groups[].rules[] | [.name,.health,.state] | @tsv' | tee /tmp/rules
+          [ "$(wc -l < /tmp/rules)" = 12 ] && ! grep -v "ok" /tmp/rules
+          kubectl scale -n rag deploy/ragbox deploy/ragbox-worker --replicas=0
+          sleep 60; curl -fsS localhost:9090/api/v1/alerts | jq -c '.data.alerts[] | [.labels, .state]' | tee /tmp/alerts
+          grep -q RagboxDown /tmp/alerts
+      - if: failure()
+        run: kubectl get pods -A; kubectl get events -A --sort-by=.lastTimestamp | tail -30; kubectl logs -n rag deploy/ragbox --tail 40
