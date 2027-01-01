@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all._
 import org.llm4s.ragbox.config.RuntimeSettings
-import org.llm4s.ragbox.model.{CollectionMetrics, IndexInfo, OptimizationSuggestion, QueryAnalyticsSummary, RuntimeConfig}
+import org.llm4s.ragbox.model.{CollectionMetrics, IndexInfo, OptimizationSuggestion, QueryAnalyticsSummary, QueryConfigSnapshot, RuntimeConfig}
 import org.llm4s.ragbox.registry.QueryLogRegistryBase
 import org.llm4s.ragbox.testkit.{InMemoryQueryLogRegistry, NonFinite, TestFixtures}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -78,6 +78,79 @@ class SuggestionServiceSpec extends AnyFlatSpec with Matchers {
     val a: CollectionMetrics = metrics.head
     (a.queryCount, a.zeroResultQueries, a.p95LatencyMs, a.p95RetrievalLatencyMs) shouldBe (4, 3, 300, Some(100))
     a.avgChunksRetrieved shouldBe 1.0
+  }
+
+  // ------------------------------------------------------------ chunk rules and the reranker
+
+  /** Log `n` queries to `collection` that ran with `reranking` (None: logged before it was recorded). */
+  private def logMany(
+    registry: QueryLogRegistryBase,
+    n: Int,
+    retrieved: Int,
+    used: Int,
+    reranking: Option[String],
+    collection: String = "kb",
+    failed: Boolean = false
+  ): Unit =
+    List.fill(n)(registry.logQuery(
+      "q", Some(collection), None, None, None, Some(900), 1000, retrieved, used, None,
+      configSnapshot = Some(QueryConfigSnapshot(topK = 5, reranking = reranking)), failed = failed
+    )).sequence_.unsafeRunSync()
+
+  private val chunkSizeTitles = Seq("Low Chunk Utilization", "Low Chunk Utilization in 'kb'", "High Retrieval Volume")
+
+  private def chunkSizeSuggestions(registry: QueryLogRegistryBase): Seq[OptimizationSuggestion] =
+    suggestions(registry).filter(s => chunkSizeTitles.contains(s.title))
+
+  "The rules about many retrieved chunks" should "ignore reranked queries, which retrieve the reranker's candidates" in {
+    for (reranker <- Seq("cohere", "llm")) withClue(reranker) {
+      val registry = InMemoryQueryLogRegistry()
+      logMany(registry, 20, retrieved = 30, used = 5, Some(reranker))
+      chunkSizeSuggestions(registry) shouldBe empty
+    }
+  }
+
+  they should "judge the other queries of a period with both by their own figures" in {
+    val low = InMemoryQueryLogRegistry()
+    logMany(low, 12, retrieved = 10, used = 2, Some("none"))
+    logMany(low, 30, retrieved = 30, used = 5, Some("cohere"))
+    logMany(low, 30, retrieved = 0, used = 0, Some("none"), failed = true)
+    val utilization = chunkSizeSuggestions(low)
+    utilization.map(_.title) should contain theSameElementsAs Seq("Low Chunk Utilization", "Low Chunk Utilization in 'kb'")
+    utilization.map(s => (s.evidence.currentValue, s.evidence.sampleSize)).distinct shouldBe Seq((0.2, 12))
+
+    val many = InMemoryQueryLogRegistry()
+    logMany(many, 12, retrieved = 20, used = 20, Some("none"))
+    logMany(many, 30, retrieved = 30, used = 5, Some("cohere"))
+    chunkSizeSuggestions(many).map(s => (s.title, s.evidence.currentValue, s.evidence.sampleSize)) shouldBe
+      Seq(("High Retrieval Volume", 20.0, 12))
+  }
+
+  they should "need enough queries without a reranker: 10 in all, 5 to a collection" in {
+    def titlesWith(n: Int): Seq[String] = {
+      val registry = InMemoryQueryLogRegistry()
+      logMany(registry, n, retrieved = 10, used = 2, Some("none"))
+      logMany(registry, 30, retrieved = 30, used = 5, Some("cohere"))
+      chunkSizeSuggestions(registry).map(_.title)
+    }
+    titlesWith(4) shouldBe empty
+    titlesWith(5) shouldBe Seq("Low Chunk Utilization in 'kb'")
+    titlesWith(9) shouldBe Seq("Low Chunk Utilization in 'kb'")
+    titlesWith(10) should contain theSameElementsAs Seq("Low Chunk Utilization", "Low Chunk Utilization in 'kb'")
+  }
+
+  they should "count queries logged before the reranker was recorded" in {
+    val registry = InMemoryQueryLogRegistry()
+    logMany(registry, 10, retrieved = 20, used = 2, reranking = None)
+    chunkSizeSuggestions(registry).map(_.title) should contain theSameElementsAs chunkSizeTitles
+  }
+
+  "The rules about few or no chunks" should "still judge reranked queries" in {
+    val registry = InMemoryQueryLogRegistry()
+    logMany(registry, 20, retrieved = 0, used = 0, Some("cohere"))
+    val (entries, _) = registry.list(None, None, None, 1, 100).unsafeRunSync()
+    entries.toList.traverse_(e => registry.addFeedback(e.id, 2, None, None)).unsafeRunSync()
+    titles(registry) should contain allOf ("High Zero-Result Rate for 'kb'", "Low Retrieval Volume")
   }
 
   // ------------------------------------------------------------ rules on crafted metrics
