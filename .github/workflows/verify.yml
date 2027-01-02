@@ -1,0 +1,28 @@
+name: verify
+on: { push: { branches: ['verify/schedule-timeout'] } }
+permissions: { contents: read }
+concurrency: { group: 'verify-schedule-timeout', cancel-in-progress: false }
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '21', cache: sbt }
+      - uses: sbt/setup-sbt@v1
+      - name: Scheduler suite
+        run: sbt -batch "core/testOnly *IngestionScheduleSpec"
+      - name: Check that removing the timeout breaks the regression
+        run: |
+          file=ragbox-core/src/main/scala/org/llm4s/ragbox/ingestion/IngestionScheduler.scala
+          sed -i 's/\.timeoutAndForget(2.minutes)//' "$file"
+          git diff --exit-code "$file" && exit 1
+          if sbt -batch "core/testOnly *IngestionScheduleSpec -- -z still" > mutant.log 2>&1; then
+            cat mutant.log
+            exit 1
+          fi
+          cat mutant.log
+          grep -F 'check again after two minutes' mutant.log
+          grep -F 'Tests: succeeded 0, failed 1' mutant.log
