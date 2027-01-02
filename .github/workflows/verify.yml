@@ -1,0 +1,23 @@
+name: verify
+on: { push: { branches: ['verify/answer-waits-docs'] } }
+permissions: { contents: read }
+concurrency: { group: 'verify-answer-waits-docs', cancel-in-progress: false }
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+          bundler-cache: true
+          working-directory: docs
+      - name: Build guide
+        working-directory: docs
+        env:
+          JEKYLL_ENV: production
+        run: |
+          bundle exec jekyll build
+          grep -F '60 seconds' _site/guide/configuration.html
