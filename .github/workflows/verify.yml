@@ -1,0 +1,15 @@
+name: verify
+on: { push: { branches: ['verify/answer-waits'] } }
+permissions: { contents: read }
+concurrency: { group: 'verify-answer-waits', cancel-in-progress: false }
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '21', cache: sbt }
+      - uses: sbt/setup-sbt@v1
+      - run: sbt -batch "core/testOnly *RagboxRetryProbe"
