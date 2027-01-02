@@ -240,6 +240,14 @@ EMBEDDING_MODEL=nomic-embed-text
 EMBEDDING_DIMENSIONS=768
 ```
 
+### When the embedding provider fails {#embedding-retries}
+
+- **Questions:** after a temporary failure (rate limit, no connection, provider unavailable), the server tries
+  up to two more times, after 0.5 and 1 second, or later if the provider asks for that. It gives up once a
+  retry would begin more than 5 seconds after the first try. Hybrid searches then
+  [answer from keywords alone](/api/query#keyword-only).
+- **Documents** wait, and the server [indexes them later](#background-indexing).
+
 ### Changing the embedding model {#changing-embedding-model}
 
 To change the model without downtime, rebuild the index:

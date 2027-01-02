@@ -1,0 +1,201 @@
+name: verify
+on: { push: { branches: ['verify/**'] } }
+permissions: { contents: read }
+concurrency: { group: "${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  admin-ui:
+    name: Admin UI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin-ui
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: admin-ui/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint:check
+
+      - name: Run unit tests
+        run: npm run test:run
+
+      - name: Type check
+        run: npx vue-tsc --noEmit
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: admin-ui-dist
+          path: admin-ui/dist
+          retention-days: 1
+
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    needs: admin-ui
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # sbt-dynver derives the version from git tags
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'sbt'
+
+      - name: Setup sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Download admin-ui build
+        uses: actions/download-artifact@v8
+        with:
+          name: admin-ui-dist
+          path: admin-ui/dist
+
+      - name: Compile
+        run: sbt compile
+
+      - name: Run tests with coverage
+        run: sbt clean coverage test coverageReport coverageAggregate
+        # Coverage minimum (83%) enforced via coverageFailOnMinimum in build.sbt
+
+      - name: Locate coverage report
+        id: coverage
+        if: always()
+        run: |
+          report=$(find target -path '*/scoverage-report/scoverage.xml' | head -n 1)
+          echo "Coverage report: ${report:-<none>}"
+          echo "report=${report}" >> "$GITHUB_OUTPUT"
+
+      - name: Build assembly JAR
+        run: sbt assembly
+
+  oldest-postgres:
+    name: Oldest PostgreSQL
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # sbt-dynver derives the version from git tags
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'sbt'
+
+      - name: Setup sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Run integration tests
+        run: sbt -batch "testOnly org.llm4s.ragbox.integration.*"
+        env:
+          TEST_PG_VERSION: '15'
+
+  e2e:
+    name: E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: ragdb
+        ports:
+          - 15433:5432
+        options: >-
+          --health-cmd "pg_isready -U rag -d ragdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # sbt-dynver derives the version from git tags
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'sbt'
+
+      - name: Setup sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: admin-ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: admin-ui
+        run: npm ci
+
+      - name: Get Playwright version
+        id: playwright
+        working-directory: admin-ui
+        run: echo "version=$(npx playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
+
+      - name: Install Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        working-directory: admin-ui
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Chromium system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        working-directory: admin-ui
+        run: npx playwright install-deps chromium
+
+      # Compiled up front so the backend starts quickly under Playwright's webServer timeout
+      - name: Compile backend
+        run: sbt -batch compile
+
+      - name: Run e2e tests
+        working-directory: admin-ui
+        run: npx playwright test
+
+      # In this job because the backend is compiled here already
+      - name: Build and check a custom server
+        run: scripts/extending-check.sh custom-server
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            admin-ui/playwright-report
+            admin-ui/test-results
+          retention-days: 7
